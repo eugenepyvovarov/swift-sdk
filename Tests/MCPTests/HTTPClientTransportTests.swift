@@ -146,8 +146,75 @@ import Testing
             )
 
             try await transport.connect()
-            await transport.disconnect()
+        await transport.disconnect()
+    }
+
+    @Test("Session endpoint hint updates rest endpoint", .httpClientTransportSetup)
+    func testSessionEndpointHintApplied() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+
+        let transport = HTTPClientTransport(
+            endpoint: URL(string: "https://jira.example.com/mcp/sse")!,
+            configuration: configuration,
+            streaming: true,
+            logger: nil
+        )
+
+        try await transport.connect()
+
+        // Before hint we expect the original endpoint.
+        let initialEndpoint = await transport.currentRestEndpoint()
+        #expect(initialEndpoint.absoluteString == "https://jira.example.com/mcp/sse")
+
+        // Apply a hint and ensure the override and session id are populated.
+        await transport.applyEndpointHint("/rest?sessionId=abc123")
+
+        let hintedEndpoint = await transport.currentRestEndpoint()
+        #expect(hintedEndpoint.absoluteString == "https://jira.example.com/rest?sessionId=abc123")
+        let sessionID = await transport.sessionID
+        #expect(sessionID == "abc123")
+
+        await transport.disconnect()
+    }
+
+    @Test("Session endpoint hint handler invoked", .httpClientTransportSetup)
+    func testSessionEndpointHintHandlerCalled() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+
+        let transport = HTTPClientTransport(
+            endpoint: URL(string: "https://jira.example.com/mcp/sse")!,
+            configuration: configuration,
+            streaming: true,
+            logger: nil
+        )
+
+        try await transport.connect()
+
+        actor HintRecorder {
+            var value: URL?
+            func record(_ url: URL) {
+                value = url
+            }
+            func current() -> URL? {
+                value
+            }
         }
+
+        let recorder = HintRecorder()
+
+        await transport.setEndpointHintHandler { url in
+            await recorder.record(url)
+        }
+
+        await transport.applyEndpointHint("https://jira.example.com/rest?sessionId=xyz789")
+
+        let observed = await recorder.current()
+        #expect(observed?.absoluteString == "https://jira.example.com/rest?sessionId=xyz789")
+
+        await transport.disconnect()
+    }
 
         @Test("Send and Receive JSON Response", .httpClientTransportSetup)
         func testSendAndReceiveJSON() async throws {

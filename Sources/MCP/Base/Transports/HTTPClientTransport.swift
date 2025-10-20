@@ -74,6 +74,8 @@ public actor HTTPClientTransport: Transport {
 
     private var initialSessionIDSignalTask: Task<Void, Never>?
     private var initialSessionIDContinuation: CheckedContinuation<Void, Never>?
+    private var restEndpointOverride: URL?
+    private var endpointHintHandler: (@Sendable (URL) async -> Void)?
 
     /// Creates a new HTTP transport client with the specified endpoint
     ///
@@ -213,7 +215,8 @@ public actor HTTPClientTransport: Transport {
             throw MCPError.internalError("Transport not connected")
         }
 
-        var request = URLRequest(url: endpoint)
+        let targetEndpoint = restEndpointOverride ?? endpoint
+        var request = URLRequest(url: targetEndpoint)
         request.httpMethod = "POST"
         request.addValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
         request.addValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -552,6 +555,11 @@ public actor HTTPClientTransport: Transport {
                         ]
                     )
 
+                    if let eventType = event.event?.lowercased(), eventType == "endpoint" {
+                        await handleEndpointEvent(rawValue: event.data)
+                        continue
+                    }
+
                     // Convert the event data to Data and yield it to the message stream
                     if !event.data.isEmpty, let data = event.data.data(using: .utf8) {
                         messageContinuation.yield(data)
@@ -563,4 +571,132 @@ public actor HTTPClientTransport: Transport {
             }
         }
     #endif
+}
+
+// MARK: - Session-aware endpoint handling
+
+extension HTTPClientTransport {
+    /// Returns the REST endpoint currently used for JSON-RPC requests.
+    public func currentRestEndpoint() -> URL {
+        restEndpointOverride ?? endpoint
+    }
+
+    /// Overrides the REST endpoint used for subsequent JSON-RPC requests.
+    public func overrideRestEndpoint(_ url: URL?) {
+        restEndpointOverride = url
+    }
+
+    /// Registers a callback that fires whenever a session endpoint hint is applied.
+    public func setEndpointHintHandler(_ handler: (@Sendable (URL) async -> Void)?) {
+        endpointHintHandler = handler
+    }
+
+    /// Exposes the endpoint hint parser for testing and custom integrations.
+    public func applyEndpointHint(_ rawValue: String) async {
+        await handleEndpointEvent(rawValue: rawValue)
+    }
+
+    private struct EndpointSSEPayload: Decodable {
+        let url: String?
+        let endpoint: String?
+        let sessionId: String?
+        let sessionID: String?
+    }
+
+    private func handleEndpointEvent(rawValue: String) async {
+        let collapsed = rawValue.split(whereSeparator: { $0.isNewline }).joined()
+        let trimmed = collapsed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        var resolvedURLString: String?
+        var hintedSessionID: String?
+
+        if trimmed.first == "{" || trimmed.first == "[" {
+            if let data = trimmed.data(using: .utf8),
+               let payload = try? JSONDecoder().decode(EndpointSSEPayload.self, from: data) {
+                resolvedURLString = payload.url ?? payload.endpoint
+                hintedSessionID = payload.sessionId ?? payload.sessionID
+            }
+        }
+
+        if resolvedURLString == nil {
+            resolvedURLString = trimmed
+        }
+
+        guard let urlString = resolvedURLString,
+              let sessionURL = resolveEndpoint(from: urlString) else {
+            logger.debug("Failed to resolve session endpoint hint", metadata: ["payload": "\(trimmed)"])
+            return
+        }
+
+        restEndpointOverride = sessionURL
+        logger.debug("Session endpoint hint applied", metadata: ["endpoint": "\(sessionURL.absoluteString)"])
+
+        if let hintedSessionID {
+            updateSessionIdentifierIfNeeded(hintedSessionID)
+        } else if let derived = deriveSessionIdentifier(from: sessionURL) {
+            updateSessionIdentifierIfNeeded(derived)
+        }
+
+        if let handler = endpointHintHandler {
+            Task {
+                await handler(sessionURL)
+            }
+        }
+    }
+
+    private func resolveEndpoint(from hint: String) -> URL? {
+        if let absolute = URL(string: hint), absolute.scheme != nil {
+            return normalizeDefaultPort(for: absolute)
+        }
+
+        if let relative = URL(string: hint, relativeTo: endpoint) {
+            return normalizeDefaultPort(for: relative.absoluteURL)
+        }
+
+        if hint.hasPrefix("/") {
+            if var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) {
+                components.path = hint
+                return normalizeDefaultPort(for: components.url ?? endpoint)
+            }
+        }
+
+        return nil
+    }
+
+    private func normalizeDefaultPort(for url: URL) -> URL {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url
+        }
+        if let port = components.port,
+           let scheme = components.scheme?.lowercased(),
+           (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
+            components.port = nil
+        }
+        return components.url ?? url
+    }
+
+    private func deriveSessionIdentifier(from url: URL) -> String? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              let items = components.queryItems else { return nil }
+        for item in items {
+            switch item.name.lowercased() {
+            case "sessionid", "session_id":
+                return item.value
+            default:
+                continue
+            }
+        }
+        return nil
+    }
+
+    private func updateSessionIdentifierIfNeeded(_ newValue: String) {
+        guard !newValue.isEmpty else { return }
+        let wasNil = sessionID == nil
+        sessionID = newValue
+        if wasNil {
+            triggerInitialSessionIDSignal()
+        }
+        logger.trace("Session identifier updated from endpoint hint", metadata: ["sessionID": "\(newValue)"])
+    }
 }
